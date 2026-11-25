@@ -1,0 +1,36 @@
+id: auth-local-verify
+inputs:
+  candidate: ${{ inputs.candidate }}
+sequence:
+- id: run_checks
+  op: command_execution
+  const: true
+  inputs:
+    env:
+      CANDIDATE: ${{ inputs.candidate }}
+      WORKTREE: ${{ context.environment.op.worktree_path }}
+      OUTBOX: ${{ context.environment.op.outbox }}
+    run: |
+      set -euo pipefail
+      scratch=$(mktemp -d)
+      trap 'rm -rf "$scratch"' EXIT
+      mkdir "$scratch/candidate" "$scratch/home"
+      git -C "$WORKTREE" archive "$CANDIDATE" | tar -xf - -C "$scratch/candidate"
+      cd "$scratch/candidate"
+      env -i PATH="$PATH" HOME="$scratch/home" CI=true WRANGLER_SEND_METRICS=false \
+        node .c2/recipes/hooks/build/verify.mjs "$CANDIDATE" "$OUTBOX"
+outputs:
+  api_version: c2.build-hook/v1
+  status: ${{ json_parse(sequence.run_checks.outputs.stdout).status }}
+  summary: ${{ json_parse(sequence.run_checks.outputs.stdout).summary }}
+  checks: ${{ json_parse(sequence.run_checks.outputs.stdout).checks }}
+  artifact_refs:
+    checks.json: ${{ sequence.run_checks.artifacts['checks.json'] }}
+    install.log: ${{ sequence.run_checks.artifacts['install.log'] }}
+    typecheck.log: ${{ sequence.run_checks.artifacts['typecheck.log'] }}
+    typecheck-ui.log: ${{ sequence.run_checks.artifacts['typecheck-ui.log'] }}
+    unit.log: ${{ sequence.run_checks.artifacts['unit.log'] }}
+    contract.log: ${{ sequence.run_checks.artifacts['contract.log'] }}
+    ui.log: ${{ sequence.run_checks.artifacts['ui.log'] }}
+    integration.log: ${{ sequence.run_checks.artifacts['integration.log'] }}
+    demo.log: ${{ sequence.run_checks.artifacts['demo.log'] }}
