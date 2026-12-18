@@ -24,18 +24,22 @@ export function authOptions(database, baseURL, secret) {
   };
 }
 
+export function fixturePool(connectionString, databaseName) {
+  const database = new URL(connectionString);
+  if (database.protocol !== "postgres:" || database.hostname !== loopback ||
+      database.pathname !== `/${databaseName}` || !database.port || database.search || database.hash) {
+    throw new Error("Fixture requires its own loopback Postgres database");
+  }
+  return new pg.Pool({ connectionString: database.href, ssl: false, max: 1, connectionTimeoutMillis: 3000 });
+}
+
 export async function serve(request, env, databaseName) {
   const url = new URL(request.url);
   if (request.method !== "GET" || url.hostname !== loopback || url.origin !== env.FIXTURE_ORIGIN ||
       (url.pathname !== "/ready" && url.pathname !== sessionPath)) {
     return new Response(null, { status: 404 });
   }
-  const database = new URL(env.FIXTURE_DATABASE);
-  if (database.protocol !== "postgres:" || database.hostname !== loopback ||
-      database.pathname !== `/${databaseName}` || !database.port || database.search || database.hash) {
-    throw new Error("Fixture requires its own loopback Postgres database");
-  }
-  const pool = new pg.Pool({ connectionString: database.href, ssl: false, max: 1, connectionTimeoutMillis: 3000 });
+  const pool = fixturePool(env.FIXTURE_DATABASE, databaseName);
   try {
     const auth = betterAuth(authOptions(pool, env.FIXTURE_ORIGIN, env.FIXTURE_SECRET));
     if (url.pathname === "/ready") {

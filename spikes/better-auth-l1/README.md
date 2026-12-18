@@ -37,3 +37,43 @@ the dry-run transcript, the local startup transcript, and the CPU profile. A
 failed assertion exits nonzero; checks blocked by an earlier stage are marked
 `not run`. The published evidence omits session cookies, database credentials,
 secrets, and raw HTTP bodies.
+
+## L2: local transaction pooling
+
+From the repository root, with the same Linux and Node prerequisites and the
+approved PgBouncer **1.26.1** on `PATH`:
+
+```sh
+cd spikes/better-auth-l1 && npm ci --include=dev --no-audit --no-fund && npm run check:l2
+```
+
+This uses four fresh fixture databases: Node and local workerd, each directly
+against Postgres and through PgBouncer. A plain SQL client verifies the pooled
+database endpoint; PgBouncer's admin `SHOW POOLS` checks that the exact
+database/user pool reports `transaction` mode. The runtime uses the same tested
+endpoint and never falls back to direct Postgres.
+
+Both runtimes call the same Better Auth adapter transaction through the L1 pool
+configuration. For each case, the harness requires these ordered Postgres
+statements on one backend session per attempt, and checks persistence by
+opening a separate direct SQL connection before teardown:
+
+| Attempt | Postgres boundaries and writes | Independent SQL counts (user / session / linked pair) |
+| --- | --- | --- |
+| Commit | `BEGIN → INSERT user → INSERT session → COMMIT` | `1 / 1 / 1` |
+| Rollback | `BEGIN → INSERT user → ROLLBACK` | `0 / 0 / 0` |
+
+The rollback error is injected only after the first adapter insert returns its
+expected ID. Its identity must escape the transaction callback unchanged. No
+rows are deleted before inspection. The fixture-only writer runs on loopback
+under a disposable token; it is not an L1 or production route.
+
+The runner prints a Node/workerd matrix and writes redacted `better-auth-l2.json`
+in the indicated directory (or `L2_OUT`). It exits nonzero for setup blockers,
+failed assertions, incomplete cases, or failed cleanup. Downstream checks that
+could not execute are `not run`. The runner removes scratch state and processes,
+including on handled `SIGINT` or `SIGTERM`. On a root-run host, let the
+unprivileged database subprocesses traverse the system temp parent (such as
+the default `/tmp`); credential files stay private. Auth's candidate hook
+requires the same L2 suite and exports its redacted result. This is not a
+managed Hyperdrive test, and nothing is deployed.

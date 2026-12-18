@@ -5,6 +5,9 @@ sequence:
 - id: run_checks
   op: command_execution
   const: true
+  execution_needs:
+    packages:
+      - 'nix:github:NixOS/nixpkgs/23bf3288d87fd6d46b0f2ef6e7050b770839f5d6#pgbouncer'
   inputs:
     env:
       CANDIDATE: ${{ inputs.candidate }}
@@ -34,3 +37,5 @@ outputs:
     ui.log: ${{ sequence.run_checks.artifacts['ui.log'] }}
     integration.log: ${{ sequence.run_checks.artifacts['integration.log'] }}
     demo.log: ${{ sequence.run_checks.artifacts['demo.log'] }}
+    better-auth-l2.log: ${{ sequence.run_checks.artifacts['better-auth-l2.log'] }}
+    better-auth-l2.json: ${{ sequence.run_checks.artifacts['better-auth-l2.json'] }}

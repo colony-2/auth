@@ -6,7 +6,8 @@
     "node": ">=22.19.0"
   },
   "scripts": {
-    "check": "node check.mjs"
+    "check": "node check.mjs",
+    "check:l2": "node --test l2-evidence.test.mjs && node check-l2.mjs"
   },
   "dependencies": {
     "@better-auth/passkey": "1.7.30",

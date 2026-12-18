@@ -5,7 +5,9 @@ import { dirname, join } from "node:path";
 import pg from "pg";
 import { loopback } from "./auth.mjs";
 
-export async function startPostgres({ scratch, port, env, start, until }) {
+export async function startPostgres({ scratch, port, env, start, until,
+  databases = ["l1_node", "l1_worker"], settings = [] }) {
+  if (!databases.every((name) => /^[a-z0-9_]+$/.test(name))) throw new Error("Invalid fixture database name");
   if (process.platform !== "linux" || !["arm64", "x64"].includes(process.arch)) {
     throw new Error("The locked Postgres distribution requires Linux x64 or arm64");
   }
@@ -39,7 +41,7 @@ export async function startPostgres({ scratch, port, env, start, until }) {
     "--auth=scram-sha-256", "--no-locale", "--encoding=UTF8", "--no-sync"]);
   unlinkSync(passwordFile);
   const server = start("postgres", join(bin, "postgres"), ["-D", dataDir, "-h", loopback,
-    "-p", String(port), "-c", "unix_socket_directories=", "-c", "fsync=off"], options);
+    "-p", String(port), "-c", "unix_socket_directories=", "-c", "fsync=off", ...settings], options);
   const url = (database) => `postgres://l1_fixture:${password}@${loopback}:${port}/${database}`;
   const admin = new pg.Pool({ connectionString: url("postgres"), ssl: false, connectionTimeoutMillis: 1000 });
   try {
@@ -47,10 +49,9 @@ export async function startPostgres({ scratch, port, env, start, until }) {
       await admin.query("SELECT 1");
       return true;
     });
-    await admin.query("CREATE DATABASE l1_node");
-    await admin.query("CREATE DATABASE l1_worker");
+    for (const database of databases) await admin.query(`CREATE DATABASE ${database}`);
   } finally {
     await admin.end();
   }
-  return { version, url };
+  return { version, url, server };
 }

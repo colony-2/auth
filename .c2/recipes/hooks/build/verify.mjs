@@ -1,6 +1,7 @@
 import { spawnSync } from "node:child_process";
 import { closeSync, openSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { cases, matrixPassed } from "../../../../spikes/better-auth-l1/l2-evidence.mjs";
 
 const [candidate, outbox] = process.argv.slice(2);
 const checks = {};
@@ -54,6 +55,35 @@ function requireCompletion(pattern, description, expectedLines) {
   };
 }
 
+function runBetterAuthL2(rootInstalled) {
+  const id = "better-auth-l2";
+  const evidence = join(outbox, `${id}.json`);
+  const fixture = ["--prefix", "spikes/better-auth-l1"];
+  const env = { ...process.env, L2_OUT: outbox };
+  const npm = (args) => spawnSync("npm", [...fixture, ...args], { env, stdio: "ignore" });
+  const unrun = Object.fromEntries(cases.map(({ runtime, route }) => [`${runtime}/${route}`, { status: "not run" }]));
+  const install = rootInstalled && npm(["ci", "--include=dev", "--no-audit", "--no-fund"]).status === 0;
+  let details = { status: "failed", cases: unrun, matrix: "not run" };
+  let reason = "Root dependency installation failed.";
+  if (rootInstalled && !install) reason = "Fixture dependency installation failed (setup blocker).";
+  if (install) {
+    writeFileSync(evidence, JSON.stringify(details), { mode: 0o600 });
+    const command = npm(["run", "check:l2"]);
+    try {
+      details = JSON.parse(readFileSync(evidence, "utf8"));
+    } catch {}
+    if (command.status === 0 && details.status === "passed" && matrixPassed(details)) {
+      reason = "All four L2 cases passed; PgBouncer 1.26.1 and effective transaction mode confirmed.";
+      checks[id] = "passed";
+    } else {
+      reason = details.matrix === "not run" ? "L2 command did not produce matrix evidence." : "L2 matrix did not pass.";
+    }
+  }
+  checks[id] ??= rootInstalled ? "failed" : "skipped";
+  writeFileSync(evidence, `${JSON.stringify({ ...details, candidate, fixtureInstall: install ? "passed" : rootInstalled ? "setup blocker" : "not run" }, null, 2)}\n`, { mode: 0o600 });
+  writeFileSync(join(outbox, `${id}.log`), `Candidate: ${candidate}\n${checks[id]}: ${reason} See ${id}.json.\n`);
+}
+
 const suites = {
   typecheck: () => run("typecheck", ["run", "typecheck"]),
   "typecheck-ui": () => run("typecheck-ui", ["run", "typecheck:ui"]),
@@ -83,6 +113,7 @@ for (const [id, check] of Object.entries(suites)) {
     writeFileSync(join(outbox, `${id}.log`), `Candidate: ${candidate}\nskipped: dependency installation failed.\n`);
   }
 }
+runBetterAuthL2(checks.install === "passed");
 
 const failed = Object.keys(checks).filter((id) => checks[id] === "failed");
 const incomplete = Object.keys(checks).filter((id) => checks[id] === "skipped");
