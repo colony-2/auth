@@ -41,9 +41,13 @@ function runVitest(id, args, filters = []) {
   });
 }
 
-function requireCompletion(pattern, description) {
+function requireCompletion(pattern, description, expectedLines) {
   return (log) => {
-    const count = readFileSync(log, "utf8").match(pattern)?.length ?? 0;
+    const output = readFileSync(log, "utf8");
+    const count = output.match(pattern)?.length ?? 0;
+    const lines = new Set(output.split(/\r?\n/));
+    const missing = expectedLines.filter((line) => !lines.has(line));
+    if (missing.length) return ["skipped", `Incomplete: missing ${missing.join("; ")}.`];
     return count > 0
       ? ["passed", `${count} ${description}.`]
       : ["skipped", `Incomplete: no ${description} reported.`];
@@ -56,8 +60,18 @@ const suites = {
   unit: () => runVitest("unit", ["test"], ["--exclude", "tests/ui/**", "--exclude", "tests/management/openapi-contract.test.ts"]),
   contract: () => runVitest("contract", ["run", "test:contract"]),
   ui: () => runVitest("ui", ["run", "test:ui"]),
-  integration: () => run("integration", ["run", "test:integration"], requireCompletion(/^integration test passed$/gm, "Worker integration completion")),
-  demo: () => run("demo", ["run", "demo:test"], requireCompletion(/^PASS .+$/gm, "passing demo scenarios")),
+  integration: () => run("integration", ["run", "test:integration"], requireCompletion(/^integration test passed$/gm, "Worker integration completion", [
+    "PASS Reports independent offline attenuation, canonical ownership and isolation",
+    "PASS Reports Worker-native macaroon issuance and renewal interoperate with the offline TypeScript holder",
+    "PASS Reports Worker rejects malformed, altered and truncated native proofs",
+    "PASS Reports recipient renewal and originating-session cutoff",
+  ])),
+  demo: () => run("demo", ["run", "demo:test"], requireCompletion(/^PASS .+$/gm, "passing demo scenarios", [
+    "PASS Workspace OpenAPI republish preserves exact ownership",
+    "PASS Workspace offline object and path handoffs",
+    "PASS Workspace kept grants follow published policy but exact grants do not move",
+    "PASS Workspace direct renewal and linked logout cutoff",
+  ])),
 };
 
 run("install", ["ci", "--include=dev", "--no-audit", "--no-fund"]);

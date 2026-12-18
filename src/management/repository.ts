@@ -11,6 +11,7 @@ import type {
 } from "../control-plane/domain";
 import type { ControlPlaneStore } from "../control-plane/store";
 import { MemoryControlPlaneStore } from "../control-plane/store";
+import type { DelegationPolicy } from "../delegation/policy";
 
 function json<T>(value: string | null, fallback: T): T {
   return value ? JSON.parse(value) as T : fallback;
@@ -30,6 +31,7 @@ export interface ServiceDraft {
   schema?: unknown;
   snippets: Record<string, string>;
   globalPolicy?: string;
+  delegation?: DelegationPolicy;
   namedPaths: Record<string, string | Record<string, string>>;
   metadata: Record<string, unknown>;
   updatedAt: string;
@@ -493,28 +495,30 @@ export class D1ManagementRepository implements ManagementRepository {
   async getServiceDraft(serviceId: string): Promise<ServiceDraft | undefined> {
     const row = await this.db.prepare("SELECT * FROM service_drafts WHERE service_id = ?").bind(serviceId).first<{
       service_id: string; openapi_json: string | null; auth_descriptor_json: string | null; schema_json: string | null;
-      snippets_json: string; global_policy: string | null; named_paths_json: string; metadata_json: string; updated_at: string;
+      snippets_json: string; global_policy: string | null; delegation_json: string | null; named_paths_json: string; metadata_json: string; updated_at: string;
     }>();
     return row ? {
       serviceId: row.service_id, ...(row.openapi_json ? { openApiDocument: JSON.parse(row.openapi_json) as unknown } : {}),
       ...(row.auth_descriptor_json ? { authDescriptor: JSON.parse(row.auth_descriptor_json) as unknown } : {}),
       ...(row.schema_json ? { schema: JSON.parse(row.schema_json) as unknown } : {}), snippets: json(row.snippets_json, {}),
       ...optional<ServiceDraft, "globalPolicy">("globalPolicy", row.global_policy), namedPaths: json(row.named_paths_json, {}),
+      ...(row.delegation_json ? { delegation: JSON.parse(row.delegation_json) as DelegationPolicy } : {}),
       metadata: json(row.metadata_json, {}), updatedAt: row.updated_at,
     } : undefined;
   }
 
   async putServiceDraft(value: ServiceDraft): Promise<void> {
     await this.db.prepare(`INSERT INTO service_drafts
-      (service_id, openapi_json, auth_descriptor_json, schema_json, snippets_json, global_policy, named_paths_json, metadata_json, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(service_id) DO UPDATE SET
+      (service_id, openapi_json, auth_descriptor_json, schema_json, snippets_json, global_policy, named_paths_json, metadata_json, updated_at, delegation_json)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(service_id) DO UPDATE SET
       openapi_json=excluded.openapi_json, auth_descriptor_json=excluded.auth_descriptor_json,
       schema_json=excluded.schema_json, snippets_json=excluded.snippets_json, global_policy=excluded.global_policy,
-      named_paths_json=excluded.named_paths_json, metadata_json=excluded.metadata_json, updated_at=excluded.updated_at`).bind(
+      named_paths_json=excluded.named_paths_json, metadata_json=excluded.metadata_json, updated_at=excluded.updated_at,
+      delegation_json=excluded.delegation_json`).bind(
       value.serviceId, value.openApiDocument ? JSON.stringify(value.openApiDocument) : null,
       value.authDescriptor ? JSON.stringify(value.authDescriptor) : null, value.schema ? JSON.stringify(value.schema) : null,
       JSON.stringify(value.snippets), value.globalPolicy ?? null, JSON.stringify(value.namedPaths),
-      JSON.stringify(value.metadata), value.updatedAt,
+      JSON.stringify(value.metadata), value.updatedAt, value.delegation === undefined ? null : JSON.stringify(value.delegation),
     ).run();
   }
 

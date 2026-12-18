@@ -1,5 +1,6 @@
 import { execFileSync, spawn } from "node:child_process";
 import { mkdir, writeFile } from "node:fs/promises";
+import { randomBytes } from "node:crypto";
 
 import { exportJWK, generateKeyPair } from "jose";
 import { unstable_startWorker } from "wrangler";
@@ -13,6 +14,7 @@ const children = [];
 const workers = [];
 
 async function prepareSecrets() {
+  const delegationKey = randomBytes(32).toString("base64url");
   const { privateKey, publicKey } = await generateKeyPair("ES256", { extractable: true });
   const privateJwk = { ...await exportJWK(privateKey), kid: "local-es256-1", alg: "ES256", use: "sig" };
   const publicJwk = { ...await exportJWK(publicKey), kid: "local-es256-1", alg: "ES256", use: "sig" };
@@ -26,6 +28,7 @@ async function prepareSecrets() {
     "BOOTSTRAP_ENABLED=true",
     `MANAGEMENT_API_URL=${DEMO_URLS.management}`,
     `MANAGEMENT_API_TOKEN=${DEMO_SECRETS.management}`,
+    `DELEGATION_KEYS=${JSON.stringify({ "projects-api": delegationKey })}`,
   ].join("\n") + "\n", { mode: 0o600 });
   await writeFile(".dev.vars.management", [
     `MANAGEMENT_BOOTSTRAP_TOKEN=${DEMO_SECRETS.management}`,
@@ -34,7 +37,7 @@ async function prepareSecrets() {
     "AUTHZ_REMOTE_PUBLISH=true",
     "AUTHZ_GATEWAY_TOKEN=local-management-gateway-token",
   ].join("\n") + "\n", { mode: 0o600 });
-  await writeFile(".dev.vars.gateway", `ADMIN_TOKEN=local-authz-admin-token\n`, { mode: 0o600 });
+  await writeFile(".dev.vars.gateway", `ADMIN_TOKEN=local-authz-admin-token\nDELEGATION_KEY=${delegationKey}\nDELEGATION_AUTHN_URL=${DEMO_URLS.authn}\n`, { mode: 0o600 });
 }
 
 function runMigrations() {
@@ -112,7 +115,7 @@ async function forward(worker, input, init) {
   const request = typeof input === "object" && input !== null && "url" in input && "method" in input
     ? input
     : new Request(input, init);
-  const body = ["GET", "HEAD"].includes(request.method) ? undefined : await request.arrayBuffer();
+  const body = ["GET", "HEAD"].includes(request.method) || request.body === null ? undefined : await request.arrayBuffer();
   return worker.fetch(request.url, {
     method: request.method,
     headers: request.headers,
@@ -149,7 +152,7 @@ async function runProgrammaticTestStack() {
   );
   const gateway = await startTestWorker(
     "wrangler.demo-authz.jsonc",
-    ".wrangler/state-gateway",
+    ".wrangler/state-authn",
     {
       AUTHN: { type: "fetcher", fetcher: tracedOutbound("gateway-authn", (request) => relay(authn, request)) },
       UPSTREAM: { type: "fetcher", fetcher: tracedOutbound("gateway-upstream", (request) => relay(upstream, request)) },
@@ -198,7 +201,7 @@ async function main() {
   start("upstream", "npx", [...wrangler, "--config", "examples/project-workspace/wrangler.jsonc", "--port", "8790", "--inspector-port", "9230", "--persist-to", ".wrangler/state-upstream", "--log-level", "warn"]);
   start("authn", "npx", [...wrangler, "--config", "wrangler.authn.jsonc", "--port", "8788", "--inspector-port", "9231", "--persist-to", ".wrangler/state-authn", "--env-file", ".dev.vars.authn", "--log-level", "warn"]);
   start("management", "npx", [...wrangler, "--config", "wrangler.management.jsonc", "--port", "8789", "--inspector-port", "9232", "--persist-to", ".wrangler/state-management", "--env-file", ".dev.vars.management", "--log-level", "warn"]);
-  start("gateway", "npx", [...wrangler, "--config", "wrangler.demo-authz.jsonc", "--port", "8787", "--inspector-port", "9233", "--persist-to", ".wrangler/state-gateway", "--env-file", ".dev.vars.gateway", "--log-level", "warn"]);
+  start("gateway", "npx", [...wrangler, "--config", "wrangler.demo-authz.jsonc", "--port", "8787", "--inspector-port", "9233", "--persist-to", ".wrangler/state-authn", "--env-file", ".dev.vars.gateway", "--log-level", "warn"]);
   start("ui", "npx", ["--no-install", "vite", "--config", "vite.config.ts", "--host", "127.0.0.1", "--port", "5173"], { VITE_MANAGEMENT_ACCESS_TOKEN: DEMO_SECRETS.management, VITE_DEMO_MODE: "true" });
 
   await Promise.all([

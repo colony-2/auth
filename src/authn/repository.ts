@@ -1,6 +1,7 @@
 import type { Subject, SubjectKind } from "../control-plane/domain";
 import type {
   CompactPathGrant,
+  DelegationSession,
   EffectiveScopeEntitlement,
   Identity,
   RefreshSession,
@@ -23,7 +24,10 @@ export interface AuthnRepository {
   listRefreshSessions(subjectId: string): Promise<RefreshSession[]>;
   revokeRefreshSession(sessionId: string, at: string): Promise<boolean>;
   revokeRefreshSessionByHash(tokenHash: string, at: string): Promise<boolean>;
-  entitlementsFor(subjectId: string, serviceId: string): Promise<EffectiveScopeEntitlement[]>;
+  putDelegationSession(session: DelegationSession): Promise<void>;
+  getDelegationSession(sessionId: string): Promise<DelegationSession | undefined>;
+  revokeDelegationSession(sessionId: string, subjectId: string, at: number): Promise<boolean>;
+  entitlementsFor(subjectId: string, serviceId: string, requireAuthoritative?: boolean): Promise<EffectiveScopeEntitlement[]>;
   recordAuthEvent(subjectId: string, action: string, detail?: Record<string, unknown>): Promise<void>;
 }
 
@@ -49,15 +53,22 @@ export class RemoteEntitlementAuthnRepository implements AuthnRepository {
   listRefreshSessions = (subjectId: string) => this.delegate.listRefreshSessions(subjectId);
   revokeRefreshSession = (sessionId: string, at: string) => this.delegate.revokeRefreshSession(sessionId, at);
   revokeRefreshSessionByHash = (tokenHash: string, at: string) => this.delegate.revokeRefreshSessionByHash(tokenHash, at);
+  putDelegationSession = (session: DelegationSession) => this.delegate.putDelegationSession(session);
+  getDelegationSession = (sessionId: string) => this.delegate.getDelegationSession(sessionId);
+  revokeDelegationSession = (sessionId: string, subjectId: string, at: number) => this.delegate.revokeDelegationSession(sessionId, subjectId, at);
   recordAuthEvent = (subjectId: string, action: string, detail?: Record<string, unknown>) => this.delegate.recordAuthEvent(subjectId, action, detail);
 
-  async entitlementsFor(subjectId: string, serviceId: string): Promise<EffectiveScopeEntitlement[]> {
+  async entitlementsFor(subjectId: string, serviceId: string, requireAuthoritative = false): Promise<EffectiveScopeEntitlement[]> {
     const response = await (this.managementFetcher?.fetch.bind(this.managementFetcher) ?? fetch)(
       `${this.managementUrl.replace(/\/$/, "")}/services/${encodeURIComponent(serviceId)}/subjects/${encodeURIComponent(subjectId)}/claim-preview`,
       { headers: { authorization: `Bearer ${this.managementToken}` } },
     );
     if (!response.ok) throw new Error(`management claim projection failed with ${response.status}`);
-    const value = await response.json<{ azs?: string[] }>();
+    const value = await response.json<{ azs?: string[]; subjectId?: string; serviceId?: string }>();
+    if (requireAuthoritative && (value.subjectId !== subjectId || value.serviceId !== serviceId ||
+        !Array.isArray(value.azs) || !value.azs.every((claim) => typeof claim === "string"))) {
+      throw new Error("authoritative management claim projection unavailable");
+    }
     return (value.azs ?? []).map(decodeCompactScopeClaim);
   }
 }
@@ -71,6 +82,7 @@ export class MemoryAuthnRepository implements AuthnRepository {
   private readonly subjects = new Map<string, Subject>();
   private readonly credentials = new Map<string, ServiceAccountCredential>();
   private readonly sessions = new Map<string, RefreshSession>();
+  private readonly delegationSessions = new Map<string, DelegationSession>();
   private readonly entitlements = new Map<string, EffectiveScopeEntitlement[]>();
   readonly events: Array<{ subjectId: string; action: string; detail?: Record<string, unknown> }> = [];
 
@@ -157,6 +169,22 @@ export class MemoryAuthnRepository implements AuthnRepository {
     return copy(this.entitlements.get(`${subjectId}:${serviceId}`) ?? []);
   }
 
+  async putDelegationSession(session: DelegationSession): Promise<void> {
+    this.delegationSessions.set(session.sessionId, copy(session));
+  }
+
+  async getDelegationSession(sessionId: string): Promise<DelegationSession | undefined> {
+    const session = this.delegationSessions.get(sessionId);
+    return session && copy(session);
+  }
+
+  async revokeDelegationSession(sessionId: string, subjectId: string, at: number): Promise<boolean> {
+    const session = this.delegationSessions.get(sessionId);
+    if (!session || session.subjectId !== subjectId || session.revokedAt !== undefined) return false;
+    session.revokedAt = at;
+    return true;
+  }
+
   setEntitlements(subjectId: string, serviceId: string, values: EffectiveScopeEntitlement[]): void {
     this.entitlements.set(`${subjectId}:${serviceId}`, copy(values));
   }
@@ -210,6 +238,7 @@ interface SessionRow {
   expires_at: string;
   revoked_at: string | null;
   rotated_from: string | null;
+  origin_session_id: string | null;
   user_agent: string | null;
   ip_hash: string | null;
   created_at: string;
@@ -271,6 +300,7 @@ function sessionFromRow(row: SessionRow): RefreshSession {
     expiresAt: row.expires_at,
     ...(row.revoked_at ? { revokedAt: row.revoked_at } : {}),
     ...(row.rotated_from ? { rotatedFrom: row.rotated_from } : {}),
+    ...(row.origin_session_id ? { originSessionId: row.origin_session_id } : {}),
     ...(row.user_agent ? { userAgent: row.user_agent } : {}),
     ...(row.ip_hash ? { ipHash: row.ip_hash } : {}),
     createdAt: row.created_at,
@@ -363,16 +393,34 @@ export class D1AuthnRepository implements AuthnRepository {
     await this.db.prepare(`
       INSERT INTO refresh_sessions (
         session_id, subject_id, token_hash, audience, expires_at, revoked_at, rotated_from,
-        user_agent, ip_hash, created_at, last_used_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        user_agent, ip_hash, created_at, last_used_at, origin_session_id
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(session_id) DO UPDATE SET token_hash = excluded.token_hash,
         expires_at = excluded.expires_at, revoked_at = excluded.revoked_at,
         last_used_at = excluded.last_used_at
     `).bind(
       value.sessionId, value.subjectId, value.tokenHash, value.audience, value.expiresAt,
       value.revokedAt ?? null, value.rotatedFrom ?? null, value.userAgent ?? null,
-      value.ipHash ?? null, value.createdAt, value.lastUsedAt,
+      value.ipHash ?? null, value.createdAt, value.lastUsedAt, value.originSessionId ?? null,
     ).run();
+  }
+
+  async putDelegationSession(session: DelegationSession): Promise<void> {
+    await this.db.prepare("INSERT INTO delegation_sessions (session_id, subject_id, audience, expires_at) VALUES (?, ?, ?, ?)")
+      .bind(session.sessionId, session.subjectId, session.audience, session.expiresAt).run();
+  }
+
+  async getDelegationSession(sessionId: string): Promise<DelegationSession | undefined> {
+    const row = await this.db.prepare("SELECT * FROM delegation_sessions WHERE session_id = ?").bind(sessionId)
+      .first<{ subject_id: string; audience: string; expires_at: number; revoked_at: number | null }>();
+    return row ? { sessionId, subjectId: row.subject_id, audience: row.audience, expiresAt: row.expires_at,
+      ...(row.revoked_at !== null ? { revokedAt: row.revoked_at } : {}) } : undefined;
+  }
+
+  async revokeDelegationSession(sessionId: string, subjectId: string, at: number): Promise<boolean> {
+    const result = await this.db.prepare("UPDATE delegation_sessions SET revoked_at = ? WHERE session_id = ? AND subject_id = ? AND revoked_at IS NULL")
+      .bind(at, sessionId, subjectId).run();
+    return (result.meta.changes ?? 0) > 0;
   }
 
   async findRefreshSession(tokenHash: string): Promise<RefreshSession | undefined> {

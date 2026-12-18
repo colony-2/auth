@@ -3,6 +3,7 @@ import { createServer } from "node:http";
 
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import { unstable_dev } from "wrangler";
+import { runReportsDelegationTests } from "./test-reports-delegation.mjs";
 
 const BASE_URL = "http://127.0.0.1";
 const ADMIN_TOKEN = "local-admin-token";
@@ -929,6 +930,7 @@ async function main() {
   try {
     await runProxyTests(upstream.origin, tokens);
     await runEmbeddedTests(upstream.origin, tokens);
+    await runReportsDelegationTests();
     console.log("integration test passed");
   } finally {
     await upstream.close();

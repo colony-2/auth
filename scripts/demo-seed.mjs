@@ -1,9 +1,10 @@
 import {
   DEMO_SECRETS,
   DEMO_URLS,
-  authDescriptor,
+
   demoOpenApi,
   demoVocabulary,
+  delegation,
   globalPolicy,
   pathPolicy,
   projectPolicy,
@@ -54,19 +55,19 @@ export async function seedDemo() {
   const services = await management("/services");
   if (!services.items.some((service) => service.serviceId === "projects-api")) {
     await management("/services", { method: "POST", body: { serviceId: "projects-api", name: "Project Workspace", description: "Reference project and path authorization service", vocabulary: demoVocabulary } });
-    await management("/services/projects-api/import-openapi", { method: "POST", body: { document: demoOpenApi } });
   }
+  await management("/services/projects-api/import-openapi", { method: "POST", body: { document: demoOpenApi } });
   const draft = await management("/services/projects-api/config");
   await management("/services/projects-api/config", {
     method: "PUT",
     body: {
-      openApiDocument: demoOpenApi,
-      authDescriptor,
+      ...draft,
       snippets: { "project.roles": projectPolicy, "path.grants": pathPolicy },
       globalPolicy,
+      delegation,
       namedPaths: {},
       metadata: { sample: "project-workspace" },
-      ...(draft?.schema ? { schema: draft.schema } : {}),
+
     },
   });
 

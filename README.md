@@ -26,6 +26,7 @@ OpenAPI is still the source contract for actions and resources, but the runtime 
 The repository includes the control-plane services needed to operate the gateway:
 
 - [Authentication service](docs/AUTHENTICATION_SERVICE.md) issues asymmetric JWTs and compact authorization claims.
+- [Offline credential attenuation](docs/DELEGATION.md) covers first-party bearer handoff and session-based renewal for opted-in services.
 - [Management service](docs/MANAGEMENT_SERVICE.md) owns service vocabularies, scopes, subjects, groups, bindings, policies, and immutable published artifacts.
 - [Management OpenAPI](openapi/management-service.openapi.yaml) is the canonical API contract used by the implementation, generated TypeScript types, contract tests, and React client.
 - [Management console](ui/) provides vocabulary, scope, identity, publishing, simulation, audit, approval, break-glass, and operational views.

@@ -3,6 +3,7 @@
   "name": "authn-service",
   "main": "src/authn/worker.ts",
   "compatibility_date": "2026-04-05",
+  "r2_buckets": [{ "binding": "POLICY_BUCKET", "bucket_name": "authz-policy-bucket" }],
   "d1_databases": [
     {
       "binding": "CONTROL_DB",

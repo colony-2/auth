@@ -33,10 +33,19 @@ export interface RefreshSession {
   expiresAt: string;
   revokedAt?: string;
   rotatedFrom?: string;
+  originSessionId?: string;
   userAgent?: string;
   ipHash?: string;
   createdAt: string;
   lastUsedAt: string;
+}
+
+export interface DelegationSession {
+  sessionId: string;
+  subjectId: string;
+  audience: string;
+  expiresAt: number;
+  revokedAt?: number;
 }
 
 export interface CompactPathGrant {
@@ -65,6 +74,7 @@ export interface TokenPair {
   expiresIn: number;
   refreshToken?: string;
   refreshExpiresIn?: number;
+  originSessionId?: string;
 }
 
 export interface PublicJwk {

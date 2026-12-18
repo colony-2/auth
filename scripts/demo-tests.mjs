@@ -1,8 +1,9 @@
 import { readFile } from "node:fs/promises";
 
 import { SignJWT, importJWK } from "jose";
+import { attenuate } from "authz-worker/delegation";
 
-import { DEMO_SECRETS, DEMO_URLS } from "./demo-data.mjs";
+import { DEMO_SECRETS, DEMO_URLS, demoOpenApi } from "./demo-data.mjs";
 import { mintDemoToken } from "./demo-token.mjs";
 
 const results = [];
@@ -14,7 +15,7 @@ async function check(name, action) {
     console.log(`PASS ${name}`);
   } catch (error) {
     results.push({ name, status: "fail", error: error.message });
-    console.error(`FAIL ${name}: ${error.message}`);
+    console.error(`FAIL ${name}:`, error);
   }
 }
 
@@ -58,6 +59,28 @@ async function browserPreflight(url, method, requestedHeaders) {
     },
   });
 }
+
+async function auth(path, body, token) {
+  return fetch(`${DEMO_URLS.authn}${path}`, {
+    method: "POST", headers: { "content-type": "application/json", ...(token ? { authorization: `Bearer ${token}` } : {}) },
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+  });
+}
+
+async function delegatedLogin(username) {
+  const response = await auth("/auth/login", { username, password: `${username}-password`, audience: "projects-api", credentialProfile: "delegation-v1" });
+  equal(response.status, 200, "delegated login");
+  return response.json();
+}
+
+async function offlineHandoff(token, grants) {
+  const original = globalThis.fetch;
+  globalThis.fetch = () => { throw new Error("network disabled during handoff"); };
+  try { return await attenuate(token, grants); } finally { globalThis.fetch = original; }
+}
+
+const keep = (actionId) => ({ actionId, mode: "keep" });
+const exactAlpha = (actionId) => ({ actionId, mode: "resource", resourceType: "Project", resourceScopeId: "proj-alpha", resourceId: "proj-alpha" });
 
 function includesHeader(response, name, expected) {
   const values = (response.headers.get(name) ?? "").toLowerCase().split(/,\s*/);
@@ -198,6 +221,77 @@ export async function runDemoTests() {
     equal(status.response.status, 200, "status");
     if (typeof status.body.dirtyProjections !== "number") throw new Error("dirty projection count is missing");
     if (!Array.isArray(status.body.recentReplications)) throw new Error("replication status is missing");
+  });
+
+  await check("Workspace OpenAPI republish preserves exact ownership", async () => {
+
+    const root = await delegatedLogin("alice");
+    const exact = await offlineHandoff(root.accessToken, [exactAlpha("readProject")]);
+    const wrongOwner = await offlineHandoff(root.accessToken, [{ ...exactAlpha("readProject"), resourceScopeId: "proj-beta" }]);
+    equal((await gateway(exact, "/projects/proj-alpha")).status, 200, "exact read before re-import");
+
+    const imported = await management("/services/projects-api/import-openapi", "POST", { document: demoOpenApi });
+    equal(imported.response.status, 200, `re-import: ${JSON.stringify(imported.body)}`);
+    const published = await management("/services/projects-api/publish", "POST", { version: `demo-reimport-${Date.now()}` });
+    equal(published.response.status, 201, `republish: ${JSON.stringify(published.body)}`);
+    equal((await gateway(exact, "/projects/proj-alpha")).status, 200, "same signed window after republish");
+    equal((await gateway(wrongOwner, "/projects/proj-alpha")).status, 403, "same object ID with wrong owning scope");
+  });
+
+  await check("Workspace offline object and path handoffs", async () => {
+    const root = await delegatedLogin("carol");
+    equal((await gateway(root.accessToken, "/projects/proj-alpha", "PUT")).status, 200, "root edit");
+    const middle = await offlineHandoff(root.accessToken, [exactAlpha("readProject"), exactAlpha("attenuate")]);
+    const child = await offlineHandoff(middle, [exactAlpha("readProject")]);
+    equal((await gateway(child, "/projects/proj-alpha")).status, 200, "child read");
+    equal((await gateway(child, "/projects/proj-alpha", "PUT")).status, 403, "dropped edit");
+    equal((await gateway(child, "/projects/proj-beta")).status, 403, "owner cannot be changed with scope header");
+    const fileRoot = await delegatedLogin("alice");
+    const files = await offlineHandoff(fileRoot.accessToken, [keep("readProjectFile"), keep("readFile")]);
+    equal((await gateway(files, "/projects/proj-alpha/files/shared/readme.md")).status, 200, "keep existing anchor");
+    equal((await gateway(files, "/projects/proj-beta/files/shared/readme.md")).status, 403, "wrong anchor");
+    equal((await gateway(files, "/files/shared/docs/guide.pdf")).status, 200, "keep file prefix");
+    equal((await gateway(files, "/files/private/plan.pdf")).status, 403, "outside file prefix");
+    const minted = await auth("/service-accounts/service-automation/tokens", { clientSecret: DEMO_SECRETS.serviceAccount,
+      audience: "projects-api", credentialProfile: "delegation-v1" });
+    equal(minted.status, 200, "delegated service account token");
+    const dataset = await offlineHandoff((await minted.json()).accessToken, [keep("readDataset")]);
+    equal((await gateway(dataset, "/datasets/customers/acme/raw/events.json")).status, 200, "dataset handoff");
+    equal((await gateway(dataset, "/files/customers/acme/raw/events.json")).status, 403, "cannot switch namespace");
+  });
+
+  await check("Workspace kept grants follow published policy but exact grants do not move", async () => {
+    const root = await delegatedLogin("alice");
+    const kept = await offlineHandoff(root.accessToken, [keep("readProject")]);
+    const exact = await offlineHandoff(root.accessToken, [exactAlpha("readProject")]);
+    equal((await gateway(kept, "/projects/proj-beta", "GET", "proj-beta")).status, 403, "before publication");
+    const draft = { includes: ["project.roles", "path.grants"], namedPaths: {}, staticEntities: [], metadata: {} };
+    const policy = 'permit(principal == Principal::"user-alice", action == Action::"readProject", resource == Project::"proj-beta");';
+    equal((await management("/scopes/proj-beta/config", "PUT", { ...draft, policy })).response.status, 200, "add Beta policy");
+    equal((await management("/scopes/proj-beta/publish", "POST", { version: `demo-beta-${Date.now()}` })).response.status, 201, "publish Beta policy");
+    try {
+      equal((await gateway(kept, "/projects/proj-beta", "GET", "proj-beta")).status, 200, "kept grant follows root");
+      equal((await gateway(exact, "/projects/proj-beta", "GET", "proj-beta")).status, 403, "exact grant still excludes Beta");
+    } finally {
+      await management("/scopes/proj-beta/config", "PUT", draft);
+      await management("/scopes/proj-beta/publish", "POST", { version: `demo-beta-restored-${Date.now()}` });
+    }
+  });
+
+  await check("Workspace direct renewal and linked logout cutoff", async () => {
+    const root = await delegatedLogin("alice");
+    const middle = await offlineHandoff(root.accessToken, [keep("readProject"), keep("attenuate"), keep("renew")]);
+    const child = await offlineHandoff(middle, [keep("renew"), exactAlpha("readProject")]);
+    const unrenewable = await offlineHandoff(middle, [exactAlpha("readProject")]);
+    equal((await auth("/auth/delegations/renew", undefined, unrenewable)).status, 401, "omitted renew");
+    const rotating = await auth("/auth/refresh", { refreshToken: root.refreshToken });
+    equal(rotating.status, 200, "ordinary refresh rotation");
+    const renewed = await auth("/auth/delegations/renew", undefined, child);
+    equal(renewed.status, 200, "direct descendant renewal after rotation");
+    const bearer = (await renewed.json()).accessToken;
+    equal((await auth("/auth/logout", { refreshToken: (await rotating.json()).refreshToken })).status, 204, "linked logout");
+    equal((await auth("/auth/delegations/renew", undefined, bearer)).status, 401, "cannot renew after linked logout");
+    equal((await gateway(bearer, "/projects/proj-alpha")).status, 200, "signed window survives logout");
   });
 
   const failures = results.filter((result) => result.status === "fail");

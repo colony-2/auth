@@ -1026,12 +1026,28 @@ export interface components {
                 [key: string]: string;
             };
             globalPolicy?: string;
+            delegation?: components["schemas"]["DelegationPolicy"];
             namedPaths: {
                 [key: string]: unknown;
             };
             metadata: {
                 [key: string]: unknown;
             };
+        };
+        DelegationPolicy: {
+            operations: components["schemas"]["Identifier"][];
+            /** @description Cedar policy evaluated separately for Action::attenuate. */
+            policy: string;
+            renewable: boolean;
+            window: {
+                defaultSeconds: number;
+                groups?: components["schemas"]["DelegationDurationOverride"][];
+                principals?: components["schemas"]["DelegationDurationOverride"][];
+            };
+        };
+        DelegationDurationOverride: {
+            id: components["schemas"]["Identifier"];
+            seconds: number;
         };
         ServiceDraft: components["schemas"]["ServiceDraftInput"] & {
             serviceId: components["schemas"]["Identifier"];

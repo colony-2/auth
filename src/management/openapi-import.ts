@@ -28,15 +28,18 @@ function pathParameters(path: string): Array<{ name: string; greedy: boolean }> 
   }));
 }
 
-function pathRegex(path: string): string {
+const PATH_SUFFIX_GROUP = "anchoredPath";
+
+function pathRegex(path: string, suffixStart?: string): string {
   let result = "";
   let cursor = 0;
   for (const match of path.matchAll(/\{([A-Za-z_][A-Za-z0-9_]*)(\+)?\}/g)) {
     result += escapeRegex(path.slice(cursor, match.index));
+    if (match[1] === suffixStart) result += `(?<${PATH_SUFFIX_GROUP}>`;
     result += `(?<${match[1]}>${match[2] ? ".+" : "[^/]+"})`;
     cursor = (match.index ?? 0) + match[0].length;
   }
-  return `^${result}${escapeRegex(path.slice(cursor))}$`;
+  return `^${result}${escapeRegex(path.slice(cursor))}${suffixStart ? ")" : ""}$`;
 }
 
 function operationId(method: string, path: string, operation: Record<string, unknown>): string {
@@ -91,14 +94,30 @@ export function importOpenApiVocabulary(
         (method === "get" || method === "head" ? "read" : "write");
       const actionId = string(operation["x-authz-action-id"]) ?? id;
       const resourceIdParameter = string(operation["x-authz-resource-id-param"]) ?? parameters[0]?.name;
-      const resourceId: ValueExtractor = resourceIdParameter
+      const literalResourceId = string(operation["x-authz-resource-id"]);
+      const resourceId: ValueExtractor = resourceIdParameter && !literalResourceId
         ? { source: "path_group", name: resourceIdParameter }
-        : { source: "literal", value: id };
+        : { source: "literal", value: literalResourceId ?? id };
+      const ownerParameter = string(operation["x-authz-resource-scope-id-param"]);
+      if ("x-authz-resource-scope-id-param" in operation) {
+        const owners = parameters.filter(({ name }) => name === ownerParameter);
+        if (owners.length !== 1 || owners[0]!.greedy) {
+          throw new Error(`${method.toUpperCase()} ${path}: x-authz-resource-scope-id-param must name a non-greedy path parameter`);
+        }
+      }
       let pathSpace: string | undefined;
       let pathDescriptor: CompiledAuthOperation["pathSpace"];
+      const pathSuffixStart = string(operation["x-authz-path-start-param"]);
+      if ("x-authz-path-start-param" in operation &&
+          (targetKind !== "path" || !pathSuffixStart || !path.split("/").includes(`{${pathSuffixStart}}`) ||
+           parameters.filter(({ name }) => name === pathSuffixStart).length !== 1 ||
+           parameters.some(({ name }) => name === PATH_SUFFIX_GROUP))) {
+        throw new Error(`${method.toUpperCase()} ${path}: x-authz-path-start-param must name a whole, non-greedy path segment without a conflicting capture`);
+      }
       if (targetKind === "path") {
         pathSpace = string(operation["x-authz-path-space"]) ?? path.split("/").filter(Boolean)[0] ?? "default";
-        const pathParameter = string(operation["x-authz-path-param"]) ?? parameters.find((value) => value.greedy)?.name;
+        const pathParameter = pathSuffixStart ? PATH_SUFFIX_GROUP :
+          string(operation["x-authz-path-param"]) ?? parameters.find((value) => value.greedy)?.name;
         if (!pathParameter) warnings.push(`${method.toUpperCase()} ${path}: path target has no greedy path parameter`);
         const anchorKind = string(operation["x-authz-path-anchor-kind"]) === "resource" ? "resource" : "service";
         upsertById(pathSpaces, {
@@ -127,13 +146,14 @@ export function importOpenApiVocabulary(
       operations.push({
         operationId: id,
         method: method.toUpperCase(),
-        pathPattern: pathRegex(path),
+        pathPattern: pathRegex(path, pathSuffixStart),
         actionId,
         permissionProfile,
         permissionId,
         targetKind,
         resourceType,
         resourceId,
+        ...(ownerParameter ? { resourceScopeId: { source: "path_group", name: ownerParameter } } : {}),
         ...(pathDescriptor ? { pathSpace: pathDescriptor } : {}),
       });
     }

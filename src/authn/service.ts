@@ -18,6 +18,7 @@ import {
 } from "./crypto";
 import type { AuthnRepository } from "./repository";
 import type { AuthnConfig, RequestMetadata, TokenPair } from "./types";
+import { DelegationLifecycle, type DelegationSource } from "./delegation";
 
 export type AuthnErrorCode =
   | "invalid_request"
@@ -46,6 +47,7 @@ export interface LoginInput {
   password: string;
   audience: string;
   mfaCode?: string;
+  delegated?: boolean;
 }
 
 export interface FederatedOidcInput {
@@ -56,13 +58,15 @@ export interface FederatedOidcInput {
 
 export class AuthenticationService {
   private readonly now: () => number;
+  readonly delegations?: DelegationLifecycle;
 
   constructor(
     private readonly repository: AuthnRepository,
     private readonly config: AuthnConfig,
-    options: { now?: () => number } = {},
+    options: { now?: () => number; delegation?: DelegationSource } = {},
   ) {
     this.now = options.now ?? Date.now;
+    if (options.delegation) this.delegations = new DelegationLifecycle(repository, config, options.delegation, this.now);
   }
 
   jwks(): { keys: AuthnConfig["publicJwks"] } {
@@ -96,7 +100,8 @@ export class AuthenticationService {
     identity.updatedAt = identity.lastLoginAt;
     await this.repository.putIdentity(identity);
     await this.repository.recordAuthEvent(subject.subjectId, "auth.login", { audience: input.audience });
-    return this.issueTokenPair(subject.subjectId, input.audience, metadata);
+    const delegated = input.delegated ? await this.requireDelegations().issue(subject.subjectId, input.audience) : undefined;
+    return this.issueTokenPair(subject.subjectId, input.audience, metadata, undefined, delegated?.originSessionId, delegated);
   }
 
   async federatedOidcLogin(input: FederatedOidcInput, metadata: RequestMetadata = {}): Promise<TokenPair> {
@@ -188,7 +193,7 @@ export class AuthenticationService {
     return this.issueTokenPair(subject.subjectId, input.audience, metadata);
   }
 
-  async serviceAccountToken(subjectId: string, clientSecret: string, audience: string): Promise<TokenPair> {
+  async serviceAccountToken(subjectId: string, clientSecret: string, audience: string, delegated = false): Promise<TokenPair> {
     this.assertAudience(audience);
     const subject = await this.requireActiveSubject(subjectId);
     if (subject.kind !== "ServiceAccount") {
@@ -196,14 +201,18 @@ export class AuthenticationService {
     }
     const now = this.isoNow();
     const credentials = await this.repository.listServiceAccountCredentials(subjectId);
-    let valid = false;
+    let matched;
     for (const credential of credentials) {
-      if (!credential.revokedAt && (!credential.expiresAt || credential.expiresAt > now)) {
-        valid ||= await verifyPassword(clientSecret, credential.secretHash);
+      if (!credential.revokedAt && (!credential.expiresAt || credential.expiresAt > now) &&
+          await verifyPassword(clientSecret, credential.secretHash)) {
+        matched = credential;
+        break;
       }
     }
-    if (!valid) throw new AuthnError("invalid_credentials", "service account credentials are invalid", 401);
+    if (!matched) throw new AuthnError("invalid_credentials", "service account credentials are invalid", 401);
     await this.repository.recordAuthEvent(subjectId, "auth.service_account_token", { audience });
+    if (delegated) return this.requireDelegations().issue(subjectId, audience,
+      matched.expiresAt ? Math.floor(Date.parse(matched.expiresAt) / 1000) : undefined);
     return this.issueAccessToken(subjectId, audience);
   }
 
@@ -217,12 +226,13 @@ export class AuthenticationService {
     await this.requireActiveSubject(session.subjectId);
     await this.repository.revokeRefreshSession(session.sessionId, now);
     await this.repository.recordAuthEvent(session.subjectId, "auth.refresh", { audience: session.audience });
-    return this.issueTokenPair(session.subjectId, session.audience, metadata, session.sessionId);
+    return this.issueTokenPair(session.subjectId, session.audience, metadata, session.sessionId, session.originSessionId);
   }
 
   async logout(refreshToken: string): Promise<void> {
     const tokenHash = await sha256(refreshToken);
     const session = await this.repository.findRefreshSession(tokenHash);
+    if (session?.originSessionId) await this.revokeOriginSession(session.subjectId, session.originSessionId);
     await this.repository.revokeRefreshSessionByHash(tokenHash, this.isoNow());
     if (session) await this.repository.recordAuthEvent(session.subjectId, "auth.logout");
   }
@@ -250,8 +260,21 @@ export class AuthenticationService {
   async revokeSession(subjectId: string, sessionId: string): Promise<boolean> {
     const session = (await this.repository.listRefreshSessions(subjectId)).find((candidate) => candidate.sessionId === sessionId);
     if (!session) return false;
+    const originRevoked = session.originSessionId
+      ? await this.revokeOriginSession(subjectId, session.originSessionId) : false;
     const revoked = await this.repository.revokeRefreshSession(sessionId, this.isoNow());
     if (revoked) await this.repository.recordAuthEvent(subjectId, "auth.session_revoke", { sessionId });
+    return revoked || originRevoked;
+  }
+
+  requireDelegations(): DelegationLifecycle {
+    if (!this.delegations) throw new AuthnError("invalid_request", "delegation is not configured", 403);
+    return this.delegations;
+  }
+
+  async revokeOriginSession(subjectId: string, sessionId: string): Promise<boolean> {
+    const revoked = await this.repository.revokeDelegationSession(sessionId, subjectId, Math.floor(this.now() / 1000));
+    if (revoked) await this.repository.recordAuthEvent(subjectId, "auth.delegation_invalidate", { sessionId });
     return revoked;
   }
 
@@ -295,8 +318,10 @@ export class AuthenticationService {
     audience: string,
     metadata: RequestMetadata,
     rotatedFrom?: string,
+    originSessionId?: string,
+    delegated?: TokenPair,
   ): Promise<TokenPair> {
-    const access = await this.issueAccessToken(subjectId, audience);
+    const access = delegated ?? await this.issueAccessToken(subjectId, audience);
     const refreshToken = randomToken();
     const now = this.isoNow();
     const sessionId = crypto.randomUUID();
@@ -307,6 +332,7 @@ export class AuthenticationService {
       audience,
       expiresAt: new Date(this.now() + this.config.refreshTokenSeconds * 1000).toISOString(),
       ...(rotatedFrom ? { rotatedFrom } : {}),
+      ...(originSessionId ? { originSessionId } : {}),
       ...metadata,
       createdAt: now,
       lastUsedAt: now,

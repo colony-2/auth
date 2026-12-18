@@ -64,4 +64,47 @@ describe("OpenAPI vocabulary import", () => {
       expect.objectContaining({ operationId: "readFile", pathPattern: "^/files/(?<path>.+)$" }),
     ]);
   });
+
+  it("imports a canonical owner independently of the resource ID", () => {
+    const { authDescriptor } = importOpenApiVocabulary({
+      openapi: "3.1.0",
+      paths: {
+        "/orgs/{orgId}/reports/{reportId}": { get: {
+          "x-authz-resource-id-param": "reportId",
+          "x-authz-resource-scope-id-param": "orgId",
+        } },
+      },
+    }, baseVocabulary(), now);
+    expect(authDescriptor.operations[0]).toMatchObject({
+      resourceId: { source: "path_group", name: "reportId" },
+      resourceScopeId: { source: "path_group", name: "orgId" },
+    });
+  });
+
+  it.each(["missing", "rest", "", 42])("rejects an invalid owner capture (%s)", (parameter) => {
+    expect(() => importOpenApiVocabulary({
+      openapi: "3.1.0",
+      paths: { "/orgs/{orgId}/{rest+}": { get: { "x-authz-resource-scope-id-param": parameter } } },
+    }, baseVocabulary(), now)).toThrow("x-authz-resource-scope-id-param must name a non-greedy path parameter");
+  });
+
+  it("keeps the anchor in the path passed to policy", () => {
+    const { authDescriptor } = importOpenApiVocabulary({
+      openapi: "3.1.0",
+      paths: { "/projects/{projectId}/files/{rest+}": { get: {
+        "x-authz-target-kind": "path",
+        "x-authz-resource-type": "Project",
+        "x-authz-path-anchor-kind": "resource",
+        "x-authz-path-start-param": "projectId",
+      } } },
+    }, baseVocabulary(), now);
+    const operation = authDescriptor.operations[0]!;
+    expect(operation.pathSpace).toMatchObject({
+      anchorResourceId: { source: "path_group", name: "projectId" },
+      path: { source: "path_group", name: "anchoredPath" },
+    });
+    expect(new RegExp(operation.pathPattern).exec("/projects/alpha/files/shared/guide.pdf")?.groups).toEqual({
+      anchoredPath: "alpha/files/shared/guide.pdf", projectId: "alpha", rest: "shared/guide.pdf",
+    });
+  });
 });

@@ -3,6 +3,13 @@ import { describe, expect, it, vi } from "vitest";
 import { MemoryAuthnRepository, RemoteEntitlementAuthnRepository } from "../../src/authn/repository";
 
 describe("external entitlement projection", () => {
+  it("requires a confirmed authoritative projection for delegation duration inputs", async () => {
+    const fetch = vi.fn(async () => Response.json({}));
+    const repository = new RemoteEntitlementAuthnRepository(new MemoryAuthnRepository(), "https://entitlements.example.test",
+      "projection-token", { fetch } as unknown as Fetcher);
+    await expect(repository.entitlementsFor("user-alice", "projects-api")).resolves.toEqual([]);
+    await expect(repository.entitlementsFor("user-alice", "projects-api", true)).rejects.toThrow(/authoritative/);
+  });
   it("requests and decodes compatible compact claims", async () => {
     const fetch = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => Response.json({
       subjectId: "user-alice",

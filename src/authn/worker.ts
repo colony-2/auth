@@ -2,6 +2,8 @@ import { D1AuthnRepository, RemoteEntitlementAuthnRepository, type AuthnReposito
 import { AuthenticationService, AuthnError } from "./service";
 import { hashPassword, sha256 } from "./crypto";
 import type { AuthnConfig, OidcProviderConfig, PublicJwk, RequestMetadata } from "./types";
+import { delegationKey, DelegationError } from "../delegation/proof";
+import { loadDelegationService } from "../delegation/policy";
 
 export interface AuthnWorkerEnv {
   CONTROL_DB: D1Database;
@@ -22,6 +24,8 @@ export interface AuthnWorkerEnv {
   MANAGEMENT_API_TOKEN?: string;
   MANAGEMENT_API?: Fetcher;
   OIDC_PROVIDERS_JSON?: string;
+  DELEGATION_KEYS?: string;
+  POLICY_BUCKET?: R2Bucket;
 }
 
 function parsePositiveInt(value: string | undefined, fallback: number): number {
@@ -112,7 +116,17 @@ export async function handleAuthnRequest(request: Request, env: AuthnWorkerEnv):
       env.MANAGEMENT_API,
     );
   }
-  const service = new AuthenticationService(repository, configFromEnv(env));
+  const service = new AuthenticationService(repository, configFromEnv(env), {
+    ...(env.DELEGATION_KEYS && env.POLICY_BUCKET ? { delegation: {
+      key(audience) {
+        const keys: Record<string, string> = JSON.parse(env.DELEGATION_KEYS!);
+        const allKeys = Object.values(keys);
+        if (new Set(allKeys).size !== allKeys.length) throw new Error("delegation audiences must use separate keys");
+        return Object.hasOwn(keys, audience) ? delegationKey(keys[audience]!) : undefined;
+      },
+      policy: (audience) => loadDelegationService(env.POLICY_BUCKET!, audience),
+    } } : {}),
+  });
 
   try {
     if (request.method === "GET" && url.pathname === "/health") {
@@ -124,9 +138,27 @@ export async function handleAuthnRequest(request: Request, env: AuthnWorkerEnv):
       return response;
     }
     if (request.method === "POST" && url.pathname === "/auth/login") {
-      const body = await jsonBody<{ username?: string; password?: string; audience?: string; mfaCode?: string }>(request);
+      const body = await jsonBody<{ username?: string; password?: string; audience?: string; mfaCode?: string; credentialProfile?: string }>(request);
       if (!body.username || !body.password || !body.audience) throw new AuthnError("invalid_request", "username, password, and audience are required");
-      return json(await service.login({ username: body.username, password: body.password, audience: body.audience, ...(body.mfaCode ? { mfaCode: body.mfaCode } : {}) }, await metadata(request, env)), {}, origin);
+      return json(await service.login({ username: body.username, password: body.password, audience: body.audience,
+        ...(body.mfaCode ? { mfaCode: body.mfaCode } : {}), delegated: delegationRequested(body.credentialProfile) }, await metadata(request, env)), {}, origin);
+    }
+    if (request.method === "POST" && url.pathname === "/auth/delegations/renew") {
+      const token = bearer(request);
+      if (!token) throw new AuthnError("invalid_token", "bearer token is required", 401);
+      return json(await service.requireDelegations().renew(token), {}, origin);
+    }
+    const delegationSession = url.pathname.match(/^\/auth\/delegations\/sessions\/([^/]+)$/);
+    if (request.method === "DELETE" && delegationSession) {
+      const subjectId = await authenticatedSubject(request, service);
+      if (!await service.revokeOriginSession(subjectId, decodeURIComponent(delegationSession[1]!))) {
+        throw new AuthnError("not_found", "session not found", 404);
+      }
+      return empty(204, origin);
+    }
+    if (request.method === "POST" && url.pathname === "/internal/delegation-projection") {
+      const { audience, subjectId, at, mac } = await jsonBody<{ audience: string; subjectId: string; at: number; mac: string }>(request);
+      return json(await service.requireDelegations().projection(audience, subjectId, at, mac));
     }
     if (request.method === "POST" && url.pathname === "/auth/federated/oidc") {
       const body = await jsonBody<{ providerId?: string; idToken?: string; audience?: string }>(request);
@@ -191,9 +223,10 @@ export async function handleAuthnRequest(request: Request, env: AuthnWorkerEnv):
     }
     const serviceAccountMatch = url.pathname.match(/^\/service-accounts\/([^/]+)\/tokens$/);
     if (request.method === "POST" && serviceAccountMatch) {
-      const body = await jsonBody<{ clientSecret?: string; audience?: string }>(request);
+      const body = await jsonBody<{ clientSecret?: string; audience?: string; credentialProfile?: string }>(request);
       if (!body.clientSecret || !body.audience) throw new AuthnError("invalid_request", "clientSecret and audience are required");
-      return json(await service.serviceAccountToken(decodeURIComponent(serviceAccountMatch[1]!), body.clientSecret, body.audience), {}, origin);
+      return json(await service.serviceAccountToken(decodeURIComponent(serviceAccountMatch[1]!), body.clientSecret, body.audience,
+        delegationRequested(body.credentialProfile)), {}, origin);
     }
     if (url.pathname === "/auth/sessions" && request.method === "GET") {
       const subjectId = await authenticatedSubject(request, service);
@@ -217,12 +250,21 @@ export async function handleAuthnRequest(request: Request, env: AuthnWorkerEnv):
     }
     return json({ error: { code: "not_found", message: "route not found" } }, { status: 404 }, origin);
   } catch (error) {
+    if (error instanceof DelegationError) {
+      return json({ error: { code: "invalid_token", message: error.message } }, { status: 401 }, origin);
+    }
     if (error instanceof AuthnError) {
       return json({ error: { code: error.code, message: error.message } }, { status: error.status }, origin);
     }
     console.error("authentication request failed", error instanceof Error ? error.message : "unknown error");
     return json({ error: { code: "internal_error", message: "request failed" } }, { status: 500 }, origin);
   }
+}
+
+function delegationRequested(profile: string | undefined): boolean {
+  if (profile === undefined) return false;
+  if (profile !== "delegation-v1") throw new AuthnError("invalid_request", "unsupported credentialProfile");
+  return true;
 }
 
 export default {

@@ -3,6 +3,9 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
+  "exports": {
+    "./delegation": "./src/delegation/client.ts"
+  },
   "scripts": {
     "dev": "wrangler dev",
     "dev:authz": "wrangler dev --config wrangler.demo-authz.jsonc --port 8787",

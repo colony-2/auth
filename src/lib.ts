@@ -18,6 +18,8 @@ import { createRemoteJWKSet, customFetch, jwtVerify, type JWTPayload } from "jos
 import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
 
 import cedarWasmModule from "./cedar_wasm_bg.wasm";
+import { checkRegisteredGrants, delegationOperations, delegationRegistry, type DelegationPolicy } from "./delegation/policy";
+import { delegationDigest, delegationKey, isDelegation, matchesResource, projectionSignature, verifyDelegation } from "./delegation/proof";
 
 export type MaybePromise<T> = T | Promise<T>;
 export type CaptureSelector = string | number;
@@ -105,6 +107,8 @@ interface ResolvedAuthzRuntimeEnv {
   MAX_SCOPE_CONFIG_CACHE_ENTRIES: string;
   MAX_EFFECTIVE_POLICY_CACHE_ENTRIES: string;
   AUTHN?: Fetcher;
+  DELEGATION_KEY?: string;
+  DELEGATION_AUTHN_URL?: string;
 }
 
 interface ResolvedAuthzAdminEnv extends ResolvedAuthzRuntimeEnv {
@@ -126,6 +130,8 @@ export interface AuthzProxyEnv {
   MAX_SCOPE_CONFIG_CACHE_ENTRIES?: string;
   MAX_EFFECTIVE_POLICY_CACHE_ENTRIES?: string;
   AUTHN?: Fetcher;
+  DELEGATION_KEY?: string;
+  DELEGATION_AUTHN_URL?: string;
   UPSTREAM?: Fetcher;
 }
 
@@ -138,6 +144,8 @@ export interface AuthzEmbeddedRuntime {
   serviceIdentifier: string;
   jwksUrl: string;
   jwtIssuer?: string;
+  delegationKey?: string;
+  delegationAuthn?: Fetcher;
   scopeResolution?: ScopeResolver[];
   manifestTtlSeconds?: number;
   serviceConfigTtlSeconds?: number;
@@ -168,6 +176,7 @@ export interface ServiceGlobalConfig {
   schema?: Schema;
   openApiDocument?: unknown;
   authDescriptor: CompiledAuthDescriptor;
+  delegation?: DelegationPolicy;
   permissionProfiles?: Record<string, { name?: string; permissions?: string[] }>;
   actionCatalog?: Record<string, ActionCatalogEntry>;
   snippets: Record<string, string>;
@@ -201,6 +210,7 @@ export interface PublishServiceConfigRequest {
   schema?: Schema;
   openApiDocument?: unknown;
   authDescriptor: CompiledAuthDescriptor;
+  delegation?: DelegationPolicy;
   permissionProfiles?: Record<string, { name?: string; permissions?: string[] }>;
   actionCatalog?: Record<string, ActionCatalogEntry>;
   snippets?: Record<string, string>;
@@ -343,6 +353,7 @@ export interface AuthorizationTarget {
 }
 
 export interface AuthorizationDecisionDetails {
+  credentialProfile?: "delegation-v1";
   service: string;
   operationId: string;
   scopeId: string;
@@ -416,6 +427,7 @@ interface PreparedAuthOperation {
 
 interface PreparedEffectivePolicy {
   policySetId: string;
+  delegationPolicySetId?: string;
   schemaName?: string;
   serviceConfig: ServiceGlobalConfig;
   scopeConfig: ScopePolicyConfig;
@@ -951,6 +963,8 @@ function resolveProxyRuntimeEnv(env: AuthzProxyEnv): ResolvedAuthzRuntimeEnv {
     MAX_SCOPE_CONFIG_CACHE_ENTRIES: env.MAX_SCOPE_CONFIG_CACHE_ENTRIES ?? "32",
     MAX_EFFECTIVE_POLICY_CACHE_ENTRIES: env.MAX_EFFECTIVE_POLICY_CACHE_ENTRIES ?? "16",
     ...(env.AUTHN ? { AUTHN: env.AUTHN } : {}),
+    DELEGATION_KEY: env.DELEGATION_KEY,
+    DELEGATION_AUTHN_URL: env.DELEGATION_AUTHN_URL,
   };
 }
 
@@ -973,6 +987,8 @@ function resolveEmbeddedRuntimeEnv(runtime: AuthzEmbeddedRuntime): ResolvedAuthz
       ...(runtime.jwtIssuer ? { issuer: runtime.jwtIssuer } : {}),
     } satisfies JwtVerifierConfig),
     SCOPE_RESOLUTION: stringifyScopeResolution(runtime.scopeResolution),
+    AUTHN: runtime.delegationAuthn,
+    DELEGATION_KEY: runtime.delegationKey,
     MANIFEST_TTL_SECONDS: String(runtime.manifestTtlSeconds ?? 2),
     SERVICE_CONFIG_TTL_SECONDS: String(runtime.serviceConfigTtlSeconds ?? 30),
     SCOPE_CONFIG_TTL_SECONDS: String(runtime.scopeConfigTtlSeconds ?? 30),
@@ -1166,8 +1182,9 @@ function prepareServiceGlobalConfig(config: ServiceGlobalConfig): PreparedServic
 async function loadServiceConfig(
   env: ResolvedAuthzRuntimeEnv,
   behavior: LoadBehavior = {},
+  snapshot?: VersionManifest,
 ): Promise<PreparedServiceGlobalConfig> {
-  const manifest = await loadServiceManifest(env, behavior);
+  const manifest = snapshot ?? await loadServiceManifest(env, behavior);
   const cacheKey = `${normalizePolicyRoot(env.POLICY_ROOT)}:${manifest.activeVersion}:service-config`;
   if (!behavior.bypassInMemoryCache) {
     const cached = serviceConfigCache.get(cacheKey);
@@ -1216,8 +1233,9 @@ async function loadScopeConfig(
   env: ResolvedAuthzRuntimeEnv,
   scopeId: string,
   behavior: LoadBehavior = {},
+  snapshot?: VersionManifest,
 ): Promise<ScopePolicyConfig> {
-  const manifest = await loadScopeManifest(env, scopeId, behavior);
+  const manifest = snapshot ?? await loadScopeManifest(env, scopeId, behavior);
   const cacheKey = `${normalizePolicyRoot(env.POLICY_ROOT)}:${scopeId}:${manifest.activeVersion}:scope-config`;
   if (!behavior.bypassInMemoryCache) {
     const cached = scopeConfigCache.get(cacheKey);
@@ -1281,6 +1299,7 @@ function prepareEffectivePolicy(
   serviceVersion: string,
   scopeConfig: ScopePolicyConfig,
   serviceConfig: ServiceGlobalConfig,
+  includeDelegation: boolean,
 ): PreparedEffectivePolicy {
   ensureCedarReady();
 
@@ -1295,6 +1314,13 @@ function prepareEffectivePolicy(
     throw new Error(`failed to preparse policy set: ${cedarFailureMessage(policyParseResult)}`);
   }
 
+  let delegationPolicySetId: string | undefined;
+  if (includeDelegation && serviceConfig.delegation?.policy.trim()) {
+    delegationPolicySetId = `${policySetId}:delegation`;
+    const delegationParse = preparsePolicySet(delegationPolicySetId, { staticPolicies: serviceConfig.delegation.policy });
+    if (delegationParse.type !== "success") throw new Error(`failed to parse delegation policy: ${cedarFailureMessage(delegationParse)}`);
+  }
+
   let schemaName: string | undefined;
   if (serviceConfig.schema) {
     schemaName = `schema:${serviceName}:${serviceVersion}`;
@@ -1306,6 +1332,7 @@ function prepareEffectivePolicy(
 
   return {
     policySetId,
+    delegationPolicySetId,
     schemaName,
     serviceConfig,
     scopeConfig,
@@ -1316,10 +1343,14 @@ async function loadEffectivePolicy(
   env: ResolvedAuthzRuntimeEnv,
   scopeConfig: ScopePolicyConfig,
   preparedServiceConfig: PreparedServiceGlobalConfig,
+  delegated: boolean,
 ): Promise<PreparedEffectivePolicy> {
+  const configurationRevision = delegated
+    ? `delegation:${await delegationDigest([preparedServiceConfig.config, scopeConfig])}`
+    : preparedServiceConfig.config.version;
   const cacheKey = [
     normalizePolicyRoot(env.POLICY_ROOT),
-    preparedServiceConfig.config.version,
+    configurationRevision,
     scopeConfig.scopeId,
     scopeConfig.version,
     "effective",
@@ -1332,9 +1363,10 @@ async function loadEffectivePolicy(
   const ttlMs = effectivePolicyTtlMs(env);
   const prepared = prepareEffectivePolicy(
     env.SERVICE_IDENTIFIER,
-    preparedServiceConfig.config.version,
+    configurationRevision,
     scopeConfig,
     preparedServiceConfig.config,
+    delegated,
   );
   effectivePolicyCache.set(cacheKey, prepared, ttlMs);
   return prepared;
@@ -1939,6 +1971,7 @@ function authorizeWithCedar(
   principal: NormalizedPrincipal,
   effectivePolicy: PreparedEffectivePolicy,
   service: string,
+  policySetId = effectivePolicy.policySetId,
 ): AuthorizationAnswer {
   ensureCedarReady();
 
@@ -1953,7 +1986,7 @@ function authorizeWithCedar(
       id: target.resourceId,
     },
     context: buildContext(request, service, target),
-    preparsedPolicySetId: effectivePolicy.policySetId,
+    preparsedPolicySetId: policySetId,
     entities: buildEntities(principal, target, effectivePolicy),
     validateRequest: false,
     ...(effectivePolicy.schemaName ? { preparsedSchemaName: effectivePolicy.schemaName } : {}),
@@ -2284,8 +2317,10 @@ function matchOperation(
   descriptor: PreparedServiceGlobalConfig,
   request: Request,
   url: URL,
+  unambiguous = false,
 ): { prepared: PreparedAuthOperation; pathGroups: Record<string, string> } | null {
   const method = request.method.toUpperCase();
+  let selected: ReturnType<typeof matchOperation> = null;
 
   for (const prepared of descriptor.compiledOperations) {
     if (prepared.operation.method.toUpperCase() !== method) {
@@ -2297,13 +2332,15 @@ function matchOperation(
       continue;
     }
 
-    return {
+    if (unambiguous && (selected || match[0] !== url.pathname)) throw delegatedUseDenied();
+    selected = {
       prepared,
       pathGroups: match.groups ?? {},
     };
+    if (!unambiguous) return selected;
   }
 
-  return null;
+  return selected;
 }
 
 async function resolveOptionalStringExtractor(
@@ -2429,6 +2466,7 @@ async function buildAuthorizationTarget(
   matched: { prepared: PreparedAuthOperation; pathGroups: Record<string, string> },
   scopeConfig: ScopePolicyConfig,
   serviceConfig: ServiceGlobalConfig,
+  delegated = false,
 ): Promise<AuthorizationTarget> {
   const extractionInput = {
     request,
@@ -2459,6 +2497,7 @@ async function buildAuthorizationTarget(
   }
 
   const semantics = resolveOperationSemantics(matched.prepared.operation, serviceConfig);
+  if (delegated && semantics.targetKind === "resource" && !resourceScopeId) throw delegatedUseDenied();
   const pathSpace = await resolvePathSpace(
     matched.prepared.operation,
     extractionInput,
@@ -2535,18 +2574,68 @@ async function buildAuthorizationTarget(
   };
 }
 
+function delegatedUseDenied(status = 403): Response {
+  return jsonResponse({ error: "delegation credential is not authorized for this operation" }, { status });
+}
+
+function delegationBearer(request: Request): string | undefined {
+  const credential = request.headers.get("authorization")?.match(/^Bearer\s+(\S+)/i)?.[1];
+  return isDelegation(credential) ? credential : undefined;
+}
+
+async function delegationPrincipal(env: ResolvedAuthzRuntimeEnv, secret: Uint8Array<ArrayBuffer>, subjectId: string): Promise<JWTPayload> {
+  const at = Math.floor(Date.now() / 1000);
+  const audience = env.SERVICE_IDENTIFIER;
+  const url = new URL("/internal/delegation-projection", env.DELEGATION_AUTHN_URL ?? "https://authn.internal");
+  const init = {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ audience, subjectId, at, mac: await projectionSignature(secret, audience, subjectId, at) }),
+  };
+  const response = env.AUTHN ? await env.AUTHN.fetch(url, init) : env.DELEGATION_AUTHN_URL ? await fetch(url, init) : null;
+  if (!response?.ok) throw delegatedUseDenied(response?.status === 401 ? 403 : 503);
+  const payload = await response.json<JWTPayload>();
+  if (payload.sub !== subjectId || payload.azv !== 1 || payload.suspended !== false || !Array.isArray(payload.azs) ||
+      !payload.azs.every((claim) => typeof claim === "string")) throw delegatedUseDenied(503);
+  return payload;
+}
+
 export async function authorizeRequest(
   request: Request,
   env: ResolvedAuthzRuntimeEnv,
 ): Promise<AuthorizationDecisionDetails | null> {
   configureCaches(env);
 
-  const preparedServiceConfig = await loadServiceConfig(env);
+  const credential = delegationBearer(request);
+  const fresh = credential ? { bypassInMemoryCache: true, bypassEdgeCache: true } : undefined;
+  const serviceSnapshot = fresh ? await loadServiceManifest(env, fresh) : undefined;
+  const preparedServiceConfig = await loadServiceConfig(env, fresh, serviceSnapshot);
   const body = createRequestBodyAccessor(request);
   const url = new URL(request.url);
-  const matched = matchOperation(preparedServiceConfig, request, url);
+  const matched = matchOperation(preparedServiceConfig, request, url, !!credential);
   if (!matched) {
+    if (credential) throw delegatedUseDenied();
     return null;
+  }
+
+  const serviceId = env.SERVICE_IDENTIFIER;
+  const serviceConfig = preparedServiceConfig.config;
+  let chain: Awaited<ReturnType<typeof verifyDelegation>> | undefined;
+  let projected: JWTPayload | undefined;
+  if (credential) {
+    if (serviceSnapshot?.service !== serviceId || serviceSnapshot.activeVersion !== serviceConfig.version) throw delegatedUseDenied(503);
+    const operations = delegationOperations(serviceConfig);
+    const operation = operations?.get(matched.prepared.operation.operationId);
+    if (!env.DELEGATION_KEY || !operations || !operation) throw delegatedUseDenied();
+    const secret = delegationKey(env.DELEGATION_KEY);
+    try {
+      chain = await verifyDelegation(credential, serviceId, secret, Math.floor(Date.now() / 1000));
+    } catch {
+      throw delegatedUseDenied(401);
+    }
+    if (chain.proof.root.registry !== await delegationRegistry(serviceConfig) ||
+        !chain.proof.blocks.every((block) => checkRegisteredGrants(block.grants, operations))) throw delegatedUseDenied();
+    projected = await delegationPrincipal(env, secret, chain.proof.root.subjectId);
   }
 
   const scopeId = await resolveScopeId(env, request, url, body);
@@ -2560,14 +2649,38 @@ export async function authorizeRequest(
     );
   }
 
-  const payload = await verifyJwt(request, env);
-  const scopeManifest = await loadScopeManifest(env, scopeId);
-  const scopeConfig = await loadScopeConfig(env, scopeId);
-  const effectivePolicy = await loadEffectivePolicy(env, scopeConfig, preparedServiceConfig);
-  const target = await buildAuthorizationTarget(request, body, matched, scopeConfig, preparedServiceConfig.config);
+  const payload = projected ?? await verifyJwt(request, env);
+  const scopeManifest = await loadScopeManifest(env, scopeId, fresh);
+  const scopeConfig = await loadScopeConfig(env, scopeId, fresh, chain ? scopeManifest : undefined);
+  if (chain && (scopeConfig.scopeId !== scopeId || scopeConfig.version !== scopeManifest.activeVersion || scopeManifest.service !== serviceId)) {
+    throw delegatedUseDenied(503);
+  }
+  const effectivePolicy = await loadEffectivePolicy(env, scopeConfig, preparedServiceConfig, !!chain);
+  const target = await buildAuthorizationTarget(request, body, matched, scopeConfig, serviceConfig, !!chain);
   const principal = buildPrincipal(payload, target, scopeConfig, preparedServiceConfig.config);
-  const serviceId = env.SERVICE_IDENTIFIER;
   const answer = authorizeWithCedar(request, target, principal, effectivePolicy, serviceId);
+
+  if (chain) {
+    const grant = chain.grants?.find((entry) => entry.actionId === target.actionId);
+    const withinGrants = !chain.grants || (grant && (grant.mode === "keep" ||
+      (target.targetKind === "resource" && matchesResource(grant, target))));
+    let allowed = !!withinGrants && (target.targetKind !== "path" || principal.attrs.path_action_allowed === true) &&
+      answer.type === "success" && answer.response.decision === "allow" && answer.response.diagnostics.errors.length === 0;
+    if (allowed && chain.proof.blocks.length) {
+      const delegationTarget = { ...target, actionId: "attenuate", permissionProfile: "delegation", permissionId: "attenuate" };
+      const delegationPrincipal = buildPrincipal(payload, delegationTarget, scopeConfig, serviceConfig);
+      const delegation = effectivePolicy.delegationPolicySetId && authorizeWithCedar(
+        request, delegationTarget, delegationPrincipal, effectivePolicy, serviceId, effectivePolicy.delegationPolicySetId,
+      );
+      allowed = !!delegation && delegation.type === "success" && delegation.response.decision === "allow" &&
+        delegation.response.diagnostics.errors.length === 0;
+    }
+    const { root, window } = chain.proof;
+    allowed &&= Math.floor(Date.now() / 1000) < Math.min(window.expiresAt, chain.hardExpiry);
+    console.info(JSON.stringify({ event: "auth.delegation_use", audience: serviceId, familyId: root.familyId,
+      sessionId: root.sessionId, blockId: chain.proof.blocks.at(-1)?.id, depth: chain.proof.blocks.length, revision: serviceConfig.version, allowed }));
+    if (!allowed) throw delegatedUseDenied();
+  }
 
   if (answer.type !== "success") {
     throw jsonResponse(
@@ -2579,8 +2692,9 @@ export async function authorizeRequest(
     );
   }
 
-  const serviceManifest = await loadServiceManifest(env);
+  const serviceManifest = serviceSnapshot ?? await loadServiceManifest(env);
   const decision: AuthorizationDecisionDetails = {
+    ...(chain ? { credentialProfile: "delegation-v1" as const } : {}),
     service: serviceId,
     operationId: target.operationId,
     scopeId: target.scopeId,
@@ -2671,6 +2785,7 @@ function applyInjectedHeaders<Env>(
 ): Headers {
   const headers = new Headers(request.headers);
   headers.delete("host");
+  if (decision.credentialProfile === "delegation-v1") stripDelegationHeaders(headers);
 
   const headerSetting = options.injectAuthzHeaders;
   if (headerSetting === false) {
@@ -2687,6 +2802,11 @@ function applyInjectedHeaders<Env>(
   }
 
   return headers;
+}
+
+function stripDelegationHeaders(headers: Headers) {
+  headers.delete("authorization");
+  for (const name of [...headers.keys()]) if (name.startsWith("x-authz-")) headers.delete(name);
 }
 
 async function resolveUpstreamUrl<Env extends { UPSTREAM_ORIGIN?: string }>(
@@ -2722,6 +2842,7 @@ async function proxyRequest<Env extends { UPSTREAM_ORIGIN?: string; UPSTREAM?: F
   const headers = applyInjectedHeaders(forwarded, decision, options);
   const proxiedRequest = new Request(forwarded, {
     headers,
+    ...(decision.credentialProfile === "delegation-v1" ? { redirect: "manual" } : {}),
   });
   return await (env.UPSTREAM ? env.UPSTREAM.fetch(proxiedRequest) : fetch(proxiedRequest));
 }
@@ -2824,6 +2945,11 @@ export function withAuthorization<Env>(
           return await buildForbiddenResponse(decision, options);
         }
 
+        if (decision.credentialProfile === "delegation-v1") {
+          const headers = new Headers(request.headers);
+          stripDelegationHeaders(headers);
+          return await next(new Request(request, { headers }), env, ctx, decision);
+        }
         return await next(request, env, ctx, decision);
       } catch (error) {
         if (error instanceof Response) {
@@ -2952,6 +3078,7 @@ export async function publishServiceConfig(
     ...(body.schema ? { schema: body.schema } : {}),
     ...(body.openApiDocument !== undefined ? { openApiDocument: body.openApiDocument } : {}),
     authDescriptor: body.authDescriptor,
+    ...(body.delegation !== undefined ? { delegation: body.delegation } : {}),
     permissionProfiles: normalizePermissionProfiles(body.permissionProfiles),
     actionCatalog: normalizeActionCatalog(body.actionCatalog),
     snippets: body.snippets ?? {},
@@ -2967,6 +3094,8 @@ export async function publishServiceConfig(
   try {
     validateActionCatalog(serviceConfig.actionCatalog ?? {}, serviceConfig.permissionProfiles ?? {});
     validateGroupGraph(serviceConfig.groups ?? {});
+    delegationOperations(serviceConfig);
+    if (serviceConfig.delegation?.policy.trim()) validatePolicyText(serviceConfig.delegation.policy);
   } catch (error) {
     return jsonResponse(
       {

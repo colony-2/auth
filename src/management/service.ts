@@ -23,6 +23,7 @@ import type { CompactPathGrant } from "../authn/types";
 import { importOpenApiVocabulary } from "./openapi-import";
 import type { ManagementPublisher, PublishResult } from "./publisher";
 import type { ManagementRepository, ScopeDraft, ServiceDraft } from "./repository";
+import { delegationOperations } from "../delegation/policy";
 
 export class ManagementError extends Error {
   constructor(
@@ -92,15 +93,23 @@ export class ManagementService {
     service.updatedAt = this.isoNow();
     await this.repository.putService(service);
     const existing = await this.repository.getServiceDraft(serviceId);
+    const authDescriptor = imported!.authDescriptor;
+    const previous = existing?.authDescriptor;
+    if (previous && typeof previous === "object" && "operations" in previous &&
+        "version" in previous && typeof previous.version === "string" &&
+        JSON.stringify(previous.operations) === JSON.stringify(authDescriptor.operations)) {
+      authDescriptor.version = previous.version;
+    }
     const draft: ServiceDraft = {
       serviceId,
       openApiDocument: document,
-      authDescriptor: imported!.authDescriptor,
+      authDescriptor,
       snippets: existing?.snippets ?? {},
       namedPaths: existing?.namedPaths ?? {},
       metadata: existing?.metadata ?? {},
       ...(existing?.schema ? { schema: existing.schema } : {}),
       ...(existing?.globalPolicy ? { globalPolicy: existing.globalPolicy } : {}),
+      ...(existing?.delegation !== undefined ? { delegation: existing.delegation } : {}),
       updatedAt: this.isoNow(),
     };
     await this.repository.putServiceDraft(draft);
@@ -267,6 +276,7 @@ export class ManagementService {
     const config = this.compileServiceConfig(service, draft, version);
     let result: PublishResult;
     try {
+      delegationOperations(config);
       result = await this.publisher.publishService(serviceId, config);
     } catch (error) {
       throw new ManagementError("publish_failed", error instanceof Error ? error.message : "publish failed", 422);
@@ -381,6 +391,7 @@ export class ManagementService {
       }])),
       snippets: draft.snippets,
       ...(draft.globalPolicy ? { globalPolicy: draft.globalPolicy } : {}),
+      ...(draft.delegation !== undefined ? { delegation: draft.delegation } : {}),
       namedPaths: draft.namedPaths,
       staticEntities: [],
       metadata: {
